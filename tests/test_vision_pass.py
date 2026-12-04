@@ -3,6 +3,7 @@ import subprocess
 from types import SimpleNamespace
 
 from src.ingestion import vision_pass
+from src.orchestration import evidence_graph
 from src.models.shot import ShotRecord, ShotVisual, ShotVisualBatch, ShotVisualResult
 
 
@@ -96,6 +97,40 @@ def test_batched_vision_returns_individual_visuals_for_each_shot(monkeypatch) ->
     assert calls[0]["response_schema"] is ShotVisualBatch
     assert [shot.visual.actions for shot in result] == [["opens a door"], ["enters the room"]]
     assert all(shot.coverage == "frame_confirmed" for shot in result)
+
+
+def test_recheck_resets_visual_needed_for_confirmed_shots(monkeypatch) -> None:
+    monkeypatch.setattr(evidence_graph, "LLMClient", lambda mode: SimpleNamespace())
+
+    def fake_recheck(shot, video_path, llm, frame_count=5, model=None):
+        shot.coverage = "frame_confirmed"
+        shot.visual = ShotVisual(actions=["opens a door"])
+        return shot
+
+    monkeypatch.setattr(evidence_graph, "recheck_shot", fake_recheck)
+
+    state = {
+        "shot_records": [
+            {
+                "shot_id": "shot-0",
+                "start": 0.0,
+                "end": 2.0,
+                "audio": {"dialogue": "He opens the door."},
+                "coverage": "audio_only",
+            }
+        ],
+        "video_path": "episode.mp4",
+        "model": "gemini-test",
+        "run_id": "test-run",
+        "missing_shot_ids": ["shot-0"],
+        "round": 0,
+        "max_rounds": 2,
+    }
+
+    result = evidence_graph.recheck_flagged_shots(state)
+
+    assert result["shot_records"][0]["coverage"] == "frame_confirmed"
+    assert result["shot_records"][0]["visual_needed"] is False
 
 
 def test_vision_progress_reports_visual_shots_after_each_batch(monkeypatch) -> None:
