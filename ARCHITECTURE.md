@@ -2,12 +2,11 @@
 
 ## Pipeline
 
-1. `cli.py` accepts an episode path and runs the deterministic replay pipeline.
-2. `pipeline.py` builds a source-backed story map and constraint map.
-3. The planner creates separate promises and edit decision lists for `family`, `young_adult`, and `dialect_region`.
-4. The validator checks scene existence, spoiler risk, and source timing before a plan is accepted.
-5. Artifacts are written as JSON for editorial review and evaluator inspection.
-6. The FastAPI path can replace replay generation with Gemini multimodal analysis when `GEMINI_API_KEY` is configured.
+1. `cli.py` runs the deterministic replay pipeline; `pipeline.py` builds the story map, constraint map, and audience-specific plans.
+2. The live FastAPI path uses Gemini for audio transcription, visual evidence, evidence refinement, and Story Map generation.
+3. The live path builds the selected audience's initial plan, then makes one additional model call for a trailer polish pass. Suggestions are bounded to verified shot boundaries and supported transition/text-card fields.
+4. The validator runs again after polish. Critic spoiler concerns are retained as warnings; the validator remains the independent check.
+5. The completed plan is saved for editorial review. FFmpeg rendering happens only after the user requests a render.
 
 ## Trust boundaries
 

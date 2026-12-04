@@ -26,6 +26,7 @@ Step-1: Open new terminal
 Step-2: Install node.js from web
 Step-3: verify node.js is installed properly by `npm -v`
 Step-4: run `npm install` to install project dependencies
+Step-6: run `cd frontend`
 Step-5: run `npm run dev`
 
 Keep both terminals running and open the frontend at <http://localhost:3000>.

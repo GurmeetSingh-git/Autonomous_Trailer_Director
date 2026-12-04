@@ -10,3 +10,4 @@ __pycache__/
 /frontend/.next-dev/
 /frontend/tsconfig.tsbuildinfo
 /runtime/uploads/
+.vscode/

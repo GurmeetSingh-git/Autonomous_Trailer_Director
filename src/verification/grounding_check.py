@@ -75,7 +75,9 @@ def check(candidate: list[dict], context: dict[str, Any] | None = None) -> dict[
             if start < grounded_start - pad or end > grounded_end + pad:
                 warnings.append(f"{scene_id}: clip extends beyond the grounded window ({grounded_start:.1f}-{grounded_end:.1f}s) — partial overlap only")
 
+        text_card = item.get("text_card") or {}
         claim = " ".join(str(item.get(field, "")) for field in ("reason", "label"))
+        claim = f"{claim} {text_card.get('content', '')}"
         source_text = " ".join(str(_field(scene, field, default="")) for field in ("description", "emotion", "tone"))
         claim_words, source_words = _words(claim), _words(source_text)
         if claim_words and source_words:

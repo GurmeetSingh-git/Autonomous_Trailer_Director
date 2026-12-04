@@ -14,7 +14,7 @@ from uuid import uuid4
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from dotenv import load_dotenv
 
 from src.llm.client import LLMClient
@@ -26,11 +26,13 @@ from src.verification.validator import Validator
 from src.orchestration.review_graph import regenerate_review
 from src.ingestion.scene_detector import detect_scene_cuts, snap_scene_to_cuts
 from src.orchestration.pipeline import AUDIENCES, build_plan, default_transition_after
+from src.orchestration.trailer_critic import polish_trailer_plan
 from src.ingestion.transcribe import transcribe_audio
 from src.ingestion.shot_records import build_shot_records
 from src.ingestion.vision_pass import run_vision_pass, group_shots_for_vision
 from src.rendering.text_overlays import build_drawtext_filter
 from src.rendering.text_overlays import clamp_card_duration
+from src.orchestration.evidence_graph import refine_shot_evidence
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -169,13 +171,13 @@ class TextCard(BaseModel):
 
 
 class StoryScene(BaseModel):
-    id: str
-    title: str
-    timecode: str
+    id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    timecode: str = Field(min_length=1)
     end_timecode: str | None = None
     content_start_timecode: str | None = None
     content_end_timecode: str | None = None
-    description: str
+    description: str = Field(min_length=1)
     characters: list[str] = Field(default_factory=list)
     emotion: str = ""
     tone: str = ""
@@ -185,11 +187,15 @@ class StoryScene(BaseModel):
     text_card: TextCard | None = None 
 
 
+class GeneratedStoryScene(StoryScene):
+    source_shots: list[str] = Field(min_length=1)
+
+
 class GeneratedStoryMap(BaseModel):
-    title: str
-    logline: str
+    title: str = Field(min_length=1)
+    logline: str = Field(min_length=1)
     characters: list[StoryCharacter] = Field(default_factory=list)
-    scenes: list[StoryScene] = Field(default_factory=list)
+    scenes: list[GeneratedStoryScene] = Field(min_length=4, max_length=8)
     spoiler_budget: int = 22
 
 
@@ -311,6 +317,169 @@ Use judgment; two or three well-placed cards across the whole episode beat
 one on every scene.
 """
 
+STORY_MAP_RETRY_PROMPT = """
+Create a valid story map using only the supplied structured shot evidence.
+Return exactly four concise, chronological story beats. Each beat must have
+a distinct purpose and use real shot_id values from the evidence. Cover the
+episode's setup, development, escalation, and unresolved promise without
+revealing the ending. Do not invent characters, events, or resolutions.
+Leave text_card null for every scene on this retry.
+
+Return a non-empty title and logline. Every scene must include id, title,
+timecode, end_timecode, description, spoiler_level, and source_shots. Use
+valid timecodes and at least one source_shot per scene.
+"""
+
+
+def _story_map_retry_context(context: dict) -> dict:
+    """Keep every shot and timestamp while trimming verbose evidence fields."""
+    retry_context = {
+        key: value
+        for key, value in context.items()
+        if key not in {"shot_evidence", "supporting_evidence"}
+    }
+
+    def shorten(value, limit: int = 240):
+        if isinstance(value, str):
+            return value[:limit]
+        if isinstance(value, list):
+            return [shorten(item, 160) for item in value[:4]]
+        if isinstance(value, dict):
+            return {
+                key: shorten(item, 160)
+                for key, item in list(value.items())[:6]
+            }
+        return value
+
+    retry_context["supporting_evidence"] = {
+        key: str(value)[:2000]
+        for key, value in context.get("supporting_evidence", {}).items()
+    }
+    compact_shots = []
+    for shot in context.get("shot_evidence", []):
+        compact_shot = {
+            "shot_id": shot["shot_id"],
+            "start": shot["start"],
+            "end": shot["end"],
+            "audio": {
+                key: shorten(value)
+                for key, value in (shot.get("audio") or {}).items()
+                if key in {"dialogue", "events", "speaker"} and value
+            },
+        }
+        visual = shot.get("visual") or {}
+        if visual:
+            compact_shot["visual"] = {
+                key: shorten(value)
+                for key, value in visual.items()
+                if key in {
+                    "actions", "appearance", "characters", "location",
+                    "objects", "is_credit_or_title",
+                } and value
+            }
+        compact_shots.append(compact_shot)
+    retry_context["shot_evidence"] = compact_shots
+    return retry_context
+
+
+def _story_map_validation_details(error: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(part) for part in item['loc'])}: {item['msg']}"
+        for item in error.errors(include_input=False)
+    )[:1000]
+
+
+class _InvalidStoryMapOutput(ValueError):
+    pass
+
+
+def _generate_story_map(
+    llm: LLMClient,
+    context: dict,
+    model: str,
+    run_id: str,
+    cache_key: str,
+) -> GeneratedStoryMap:
+    def generate(prompt: str, attempt_context: dict, key: str) -> GeneratedStoryMap:
+        response = llm.generate_structured(
+            system_prompt=prompt,
+            media=None,
+            context=attempt_context,
+            response_schema=GeneratedStoryMap,
+            cache_key=key,
+            model=model,
+        )
+        response_data = response.model_dump() if isinstance(response, BaseModel) else response
+        story_map = GeneratedStoryMap.model_validate(response_data)
+        valid_shot_ids = {
+            shot.get("shot_id")
+            for shot in attempt_context.get("shot_evidence", [])
+            if shot.get("shot_id")
+        }
+        unknown_shot_ids = sorted({
+            shot_id
+            for scene in story_map.scenes
+            for shot_id in scene.source_shots
+            if shot_id not in valid_shot_ids
+        })
+        if unknown_shot_ids:
+            raise _InvalidStoryMapOutput(
+                f"scenes reference unknown shot_id values: {unknown_shot_ids[:5]}"
+            )
+        return story_map
+
+    try:
+        generated = generate(STORY_MAP_PROMPT, context, cache_key)
+    except (ValidationError, _InvalidStoryMapOutput) as first_error:
+        details = (
+            _story_map_validation_details(first_error)
+            if isinstance(first_error, ValidationError)
+            else str(first_error)
+        )
+        retry_context = _story_map_retry_context(context)
+        logger.warning(
+            "Run %s received an invalid Story Map from model %s; retrying with compact evidence. Validation: %s",
+            run_id,
+            model,
+            details,
+        )
+        try:
+            generated = generate(
+                STORY_MAP_RETRY_PROMPT,
+                retry_context,
+                f"{cache_key}-retry",
+            )
+        except (ValidationError, _InvalidStoryMapOutput) as retry_error:
+            retry_details = (
+                _story_map_validation_details(retry_error)
+                if isinstance(retry_error, ValidationError)
+                else str(retry_error)
+            )
+            logger.error(
+                "Run %s received an invalid Story Map after retry with model %s. Validation: %s",
+                run_id,
+                model,
+                retry_details,
+            )
+            raise RuntimeError(
+                f"Gemini model {model} returned an invalid Story Map after one retry: {retry_details}"
+            ) from retry_error
+        logger.info(
+            "Run %s generated %d Story Map scenes on retry with model %s.",
+            run_id,
+            len(generated.scenes),
+            model,
+        )
+        return generated
+
+    logger.info(
+        "Run %s generated %d Story Map scenes with model %s.",
+        run_id,
+        len(generated.scenes),
+        model,
+    )
+    return generated
+
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -400,12 +569,12 @@ def process_episode(
     selected_model: str,
 ) -> None:
     try:
-        audio_path = UPLOAD_DIR / f"{run_id}_extracted_audio.wav"
+        audio_path = UPLOAD_DIR / f"{run_id}_extracted_audio.mp3"
         update_run_progress(run_id, "extracting_audio")
         ffmpeg = resolve_ffmpeg_path()
         audio_cmd = [
             ffmpeg, "-y", "-nostdin", "-hide_banner", "-i", str(video_path),
-            "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
+            "-vn", "-acodec", "libmp3lame", "-b:a", "64k", "-ar", "16000", "-ac", "1",
             str(audio_path),
         ]
         try:
@@ -420,8 +589,14 @@ def process_episode(
             ) from exc
         if not audio_path.is_file() or audio_path.stat().st_size == 0:
             raise RuntimeError("Audio extraction failed; cannot analyze episode without audio.")
+        audio_size_bytes = audio_path.stat().st_size
+        logger.info(
+            "Run %s extracted compressed audio: %.2f MB (%d bytes)",
+            run_id,
+            audio_size_bytes / (1024 * 1024),
+            audio_size_bytes,
+        )
         supporting_files["extracted_audio"] = {"filename": audio_path.name, "path": str(audio_path)}
-
         update_run_progress(run_id, "detecting_scenes")
         try:
             detected_scenes = detect_scene_cuts(str(video_path))
@@ -463,7 +638,14 @@ def process_episode(
         )
         shot_evidence = [record.model_dump() for record in shot_records]
         logger.info("Built visual evidence for %d shot records in run %s.", len(shot_evidence), run_id)
-
+        update_run_progress(run_id, "verifying_story_evidence")
+        shot_evidence = refine_shot_evidence(
+            shot_evidence=shot_evidence,
+            video_path=str(video_path),
+            model=selected_model,
+            run_id=run_id,
+            max_rounds=2,
+        )
         PENDING_DIR.mkdir(parents=True, exist_ok=True)
         pending_path = PENDING_DIR / f"{run_id}.json"
         pending_path.write_text(json.dumps({
@@ -478,25 +660,46 @@ def process_episode(
         }), encoding="utf-8")
 
         update_run_progress(run_id, "building_story_map")
-        generated = llm.generate_structured(
-            system_prompt=STORY_MAP_PROMPT,
-            media=None,
-            context={
+        llm_supporting_evidence = {
+            key: value["content"]
+            for key, value in supporting_files.items()
+            if isinstance(value, dict) and "content" in value
+        }
+        compact_shot_evidence = [
+            {
+                "shot_id": shot["shot_id"],
+                "start": shot["start"],
+                "end": shot["end"],
+                "audio": {
+                    k: v
+                    for k, v in (shot.get("audio") or {}).items()
+                    if v
+                },
+                **(
+                    {"visual": {k: v for k, v in shot["visual"].items() if v}}
+                    if shot.get("coverage") == "frame_confirmed" and any((shot.get("visual") or {}).values())
+                    else {}
+                ),
+            }
+            for shot in shot_evidence
+        ]
+        generated = _generate_story_map(
+            llm,
+            {
                 "audience": audience,
                 "filename": safe_name,
-                "supporting_evidence": supporting_files,
-                "shot_evidence": shot_evidence,
+                "supporting_evidence": llm_supporting_evidence,
+                "shot_evidence": compact_shot_evidence,
             },
-            response_schema=GeneratedStoryMap,
-            cache_key=run_id,
-            model=selected_model,
+            selected_model,
+            run_id,
+            run_id,
         )
-        if not generated.scenes:
-            raise RuntimeError("The model returned no story beats for this episode.")
 
+        supporting_files.pop("pyscenedetect_cuts", None)
         _complete_run_from_story_map(
             run_id, generated, audience, safe_name, video_path, supporting_files,
-            detected_scenes, shot_evidence, pending_path,
+            detected_scenes, shot_evidence, pending_path, llm, selected_model,
         )
     except Exception as exc:
         logger.exception("Episode analysis failed for run %s", run_id)
@@ -999,6 +1202,8 @@ def _complete_run_from_story_map(
     detected_scenes: list[dict],
     shot_evidence: list[dict],
     pending_path: Path,
+    llm: LLMClient,
+    selected_model: str,
 ) -> None:
     """Build and persist a completed run after Story Map generation succeeds."""
     normalized_scenes = normalize_scenes(generated.scenes, video_path)
@@ -1038,6 +1243,20 @@ def _complete_run_from_story_map(
     log = DecisionLog()
     selected_audience = audience if audience in AUDIENCES else "family"
     plan = build_plan(selected_audience, internal_story_map, constraint_map, log)
+    plan = polish_trailer_plan(
+        plan,
+        internal_story_map,
+        shot_evidence,
+        constraint_map,
+        selected_audience,
+        selected_model,
+        run_id,
+        llm,
+    )
+    log.append("trailer_polished", {
+        "audience": selected_audience,
+        "review": plan.get("polish_review", {}),
+    })
     trailer = trailer_from_plan(run_id, plan, story_map["title"])
     runs[run_id] = {
         "status": "complete",
@@ -1338,38 +1557,66 @@ def retry_story_map(run_id: str, model: str = Form("")) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="Invalid Gemini model selection.")
 
     try:
-        generated = LLMClient(mode="live").generate_structured(
-            system_prompt=STORY_MAP_PROMPT,
-            media=None,
-            context={
+        llm_supporting_evidence = {
+            key: value["content"]
+            for key, value in checkpoint["supporting_files"].items()
+            if isinstance(value, dict) and "content" in value
+        }
+        compact_shot_evidence = [
+            {
+                "shot_id": shot["shot_id"],
+                "start": shot["start"],
+                "end": shot["end"],
+                "audio": {
+                    k: v
+                    for k, v in (shot.get("audio") or {}).items()
+                    if v
+                },
+                **(
+                    {"visual": {k: v for k, v in shot["visual"].items() if v}}
+                    if shot.get("coverage") == "frame_confirmed" and any((shot.get("visual") or {}).values())
+                    else {}
+                ),
+            }
+            for shot in checkpoint["shot_records"]
+        ]
+        llm = LLMClient(mode="live")
+        generated = _generate_story_map(
+            llm,
+            {
                 "audience": checkpoint["audience"],
                 "filename": checkpoint["filename"],
-                "supporting_evidence": checkpoint["supporting_files"],
-                "shot_evidence": checkpoint["shot_records"],
+                "supporting_evidence": llm_supporting_evidence,
+                "shot_evidence": compact_shot_evidence,
             },
-            response_schema=GeneratedStoryMap,
-            cache_key=f"{run_id}-retry-{uuid4().hex[:8]}",
-            model=selected_model,
+            selected_model,
+            run_id,
+            f"{run_id}-retry-{uuid4().hex[:8]}",
         )
-        if not generated.scenes:
-            raise HTTPException(status_code=502, detail="The model returned no story beats. Try another model or clip.")
     except HTTPException:
         raise
     except Exception as exc:
         logger.exception("Story Map retry failed for run %s", run_id)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    _complete_run_from_story_map(
-        run_id,
-        generated,
-        checkpoint["audience"],
-        checkpoint["filename"],
-        video_path,
-        checkpoint["supporting_files"],
-        checkpoint["detected_scenes"],
-        checkpoint["shot_records"],
-        pending_path,
-    )
+    checkpoint["supporting_files"].pop("pyscenedetect_cuts", None)
+    try:
+        _complete_run_from_story_map(
+            run_id,
+            generated,
+            checkpoint["audience"],
+            checkpoint["filename"],
+            video_path,
+            checkpoint["supporting_files"],
+            checkpoint["detected_scenes"],
+            checkpoint["shot_records"],
+            pending_path,
+            llm,
+            selected_model,
+        )
+    except Exception as exc:
+        logger.exception("Trailer polish failed for run %s", run_id)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"runId": run_id}
 
 

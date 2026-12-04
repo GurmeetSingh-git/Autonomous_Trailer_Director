@@ -15,7 +15,11 @@ def check(candidate, context=None) -> dict:
 
     exposed = []
     for item in candidate:
-        text = f"{item.get('reason', '')} {item.get('description', '')}".lower()
+        text_card = item.get("text_card") or {}
+        text = (
+            f"{item.get('reason', '')} {item.get('description', '')} "
+            f"{text_card.get('content', '')}"
+        ).lower()
         scene_id = item.get("scene_id")
         for fact in protected_facts:
             # Rule A: this segment's scene is exactly where the fact is first revealed.
