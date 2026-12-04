@@ -11,3 +11,6 @@ __pycache__/
 /frontend/tsconfig.tsbuildinfo
 /runtime/uploads/
 .vscode/
+/runtime/pending/
+/runtime/renders/
+/runtime/runs.json
