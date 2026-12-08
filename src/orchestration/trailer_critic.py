@@ -64,8 +64,18 @@ exact ID. Prefer boundaries that preserve a complete action or utterance;
 do not split a sentence or create clips shorter than one second. If no good
 verified boundary exists, leave the clip intact.
 
-Choose supported transitions sparingly. You may add or improve a short,
-evidence-grounded text card, but recommend no more than three cards total.
+Review each transition between adjacent segments. Keep hard cuts as the
+majority, but for plans with four or more segments aim for one or two
+evidence-supported transitions other than hard_cut, distributed across the
+timeline rather than concentrated at the penultimate cut. Use a micropause
+to let a moment land, a crossfade only when the adjacent moments are visually
+or emotionally connected, and fade_to_black for an earned emotional reset;
+do not reserve it automatically for the final beat. Leave the final segment's
+transition_after as hard_cut because it has no following clip. When changing
+a transition, provide a concise reason grounded in both adjacent segments.
+
+You may add or improve a short, evidence-grounded text card, but recommend no
+more than three cards total.
 Use protected_facts to flag possible spoilers; a warning is not permission
 to reveal the fact. The independent Validator will check the final plan.
 

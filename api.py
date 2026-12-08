@@ -971,13 +971,15 @@ Give every moment a concise, specific trailer beat_name and an emotional_goal.
 Do not use the episode/scene title, producer or cast names, or generic
 "Part One"/numbered titles as beat names.
 
-For each moment, also choose transition_after — the cut style leading INTO the
-next beat: "hard_cut" for a direct punchy cut; "micropause" for a brief beat
-of black that lets a moment land; "fade_to_black" for a slower fade, used
-sparingly, typically right before a major emotional turn or the final beat;
-"crossfade" for a smooth blend between two visually or emotionally connected
-moments, without going through black. Use hard_cut for most transitions;
-reserve the others for moments that earn them.
+For each non-final moment, choose transition_after for the cut into the next
+beat: "hard_cut" for a direct punchy cut; "micropause" for a brief beat of
+black that lets a moment land; "fade_to_black" for an earned emotional reset;
+"crossfade" for a smooth blend between visually or emotionally connected
+moments. Keep hard cuts as the majority, but for six beats aim for one or two
+supported transitions other than hard_cut, spread across the timeline rather
+than always placing the only effect before the final beat. Do not force an
+effect when the evidence does not support it. The final moment has no outgoing
+cut, so set its transition_after to "hard_cut".
 
 For every moment, also fill transition_reason with one concise sentence grounded
 in the shot_evidence of THIS moment and the next one — e.g. "Crossfade because
@@ -1699,8 +1701,14 @@ actions and repeated shots. {target_instructions}
 For each clip return a concise, story-specific beat_name, emotional_goal,
 source_in, and source_out in HH:MM:SS.ss, grounded in the shot timestamps.
 Do not use the episode/scene title or generic numbered/Part One labels as beat names.
-Choose transition_after and transition_reason for the transition into the next
-clip, using hard cuts for most clips and other transitions sparingly.
+Choose transition_after and transition_reason for each non-final clip based on
+the adjacent shot evidence. Keep hard cuts as the majority, but for four or
+more clips aim for one or two supported transitions other than hard_cut,
+distributed across the timeline rather than always placing the only effect
+before the final clip. Use micropause for a moment that should land, crossfade
+only for connected adjacent moments, and fade_to_black for an earned emotional
+reset, not automatically at the end. Do not force effects without evidence.
+Set the final clip's transition_after to hard_cut.
 
 """
             revision = LLMClient(mode="live").generate_structured(

@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from api import StoryScene, normalize_scenes, trailer_from_plan
-from orchestration.pipeline import AUDIENCES, run_director
+from orchestration.pipeline import AUDIENCES, default_transition_after, run_director
 from verification.validator import Validator
 from models.edl import build_edl
 
@@ -18,6 +18,12 @@ def test_replay_uses_content_aware_edit_ranges(tmp_path: Path) -> None:
     segments = result["plans"]["family"]["segments"]
 
     assert [(segment["source_in"], segment["source_out"]) for segment in segments] == [(0.0, 15.0), (40.0, 55.0)]
+
+
+def test_default_transitions_do_not_pin_a_fade_to_the_final_cut() -> None:
+    transitions = [default_transition_after(index, 5) for index in range(5)]
+
+    assert transitions == ["hard_cut"] * 5
 
 
 def test_uploaded_scene_ranges_are_content_aware_and_bounded(tmp_path: Path) -> None:

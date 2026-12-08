@@ -57,13 +57,8 @@ def default_story_map(episode: Path) -> dict[str, Any]:
 
 
 def default_transition_after(index: int, total: int) -> str:
-    """Positional trailer-pacing rule: a brief micropause early on, a fade
-    to black right before the final beat (title card), hard cuts elsewhere."""
-    if index >= total - 1:
-        return "hard_cut"          
-    if index == total - 2:
-        return "fade_to_black"     
-    return "micropause"            
+    """Use a hard cut as the neutral fallback; the critic selects effects from evidence."""
+    return "hard_cut"
 
 def build_plan(audience: str, story_map: dict[str, Any], constraint_map: dict[str, Any], log: DecisionLog) -> dict[str, Any]:
     """Build and validate one audience-specific trailer plan."""
